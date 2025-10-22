@@ -45,8 +45,10 @@ async function findImages(client, query = {} ) {
   if(search) {
     //const searchRegExp = new RegExp(`(?=.*${search.split(' ').join(')(?=.*')}).*`, 'i');
     //filter.$and.push({ title: searchRegExp });
-    // Mongo $search is much fasster
-    filter.$and.push({ $text: { $search: search }});
+    // Mongo $search is much faster
+    filter.$and.push(
+      { $text: { $search: search }}
+    );
   }
 
   filter.$and.push({ brand: parent });
@@ -80,13 +82,17 @@ async function findImages(client, query = {} ) {
   // logging filter for debugging an issue
   console.log(filter);
 
+  let sort = { dateupload: -1 };
+  if (filter.$and.some(cond => cond.$text)) {
+    sort = { score: { $meta: "textScore" }, dateupload: -1 };
+  }
   const cursor = client.db("image_bank").collection("images").find(filter)
-    .sort({ dateupload: -1 })
-    .skip( page > 0 ? ( ( page - 1 ) * maximumNumberOfResults ) : 0 )
+    .project(filter.$and.some(cond => cond.$text) ? { score: { $meta: "textScore" } } : {})
+    .sort(sort)
+    .skip(page > 0 ? ((page - 1) * maximumNumberOfResults) : 0)
     .limit(maximumNumberOfResults);
   const images = await cursor.toArray();
-  const count = await client.db("image_bank").collection("images").count(filter);
+  const count = await client.db("image_bank").collection("images").countDocuments(filter);
   console.log(`Found ${count} item(s).`);
   return { count, images };
-
 }
