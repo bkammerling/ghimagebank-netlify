@@ -36,54 +36,78 @@ async function findImages(client, query = {} ) {
 
   let sortClause = { dateupload: -1 };
 
-  // Build $and array for all match conditions
   const andConditions = [];
+
+  // Filters aren't considered in scoring
+  const filterConditions = [];
+  // Musts are considered in scoring
+  const mustConditions = [];
   
-  // Required: parent brand filter
+  // REQUIRED: parent brand filter
   if (parent) {
+    filterConditions.push({ 
+      text: { path: "brand", query: parent }
+    });
     andConditions.push({ brand: parent });
   }
 
   // Text search
   if (search && search.trim()) {
-    andConditions.push({ $text: { $search: search.trim() } });
-    // When using text search, sort by text score first, then by date
-    sortClause = { score: { $meta: "textScore" }, dateupload: -1 };
+    const searchWords = search.trim().split(/\s+/);
+    searchWords.forEach(word => {
+      mustConditions.push({
+        wildcard: { query: `*${word}*`, path: "title", allowAnalyzedField: true }
+      });
+    });
   }
 
   // Brand code prefix
   if (brand) {
-    andConditions.push({ title: new RegExp(`^${brand}`, 'i') });
+    filterConditions.push({ 
+      regex: { query: `${brand}[0-9]{4}.*`, path: "title", allowAnalyzedField: true }
+    });
   }
   
   // Country filter - requires spaces on either side
   if (country) {
-    andConditions.push({ title: new RegExp(`\\s${country}\\s`, 'i') });
+    filterConditions.push({ 
+      text: { query: `${country}`, path: "title" }
+    });
   }
 
   // Date range
   if (dates && dates.length > 20) {
     const [start, end] = dates.split(",").map((d) => Math.floor(new Date(d).getTime() / 1000));
-    andConditions.push({ dateupload: { $gte: start, $lte: end } });
+    filterConditions.push({
+      range: { path: "dateupload", gte: start, lte: end }
+    });
   }
 
   // LOS filter
   if (los === "true") {
-    andConditions.push({ title: /LOS/i });
+    filterConditions.push({ 
+      text: { query: `LOS`, path: "title" }
+     });
   }
 
-  // Ren filter
-  if (ren === "true") {
-    andConditions.push({ title: /^\w{1,3}Ren\d/i });
+  const pipeline = [];
+
+  // If we have filters beyond the parent brand filter, do search with compound
+  if (filterConditions.length > 1 || mustConditions.length > 0) {
+    pipeline.push({
+      $search: {
+        index: "dynamic",
+        compound: {
+          filter: filterConditions,
+          must: mustConditions
+        }
+      }
+    });
+  } else {
+    pipeline.push({ $match: { $and: andConditions } });
   }
 
-  // Build final match condition
-  const matchCondition = andConditions.length > 0 ? { $and: andConditions } : {};
-
-  const pipeline = [
-    { $match: matchCondition },
-    // Project the text score if we're doing text search
-    ...(search && search.trim() ? [{ $addFields: { score: { $meta: "textScore" } } }] : []),
+  pipeline.push(
     {
       $facet: {
         results: [
@@ -100,7 +124,7 @@ async function findImages(client, query = {} ) {
         count: { $arrayElemAt: ["$totalCount.count", 0] }
       }
     }
-  ];
+  );
 
   // logging filter for debugging an issue
   console.dir(pipeline, { depth: null, colors: true });
