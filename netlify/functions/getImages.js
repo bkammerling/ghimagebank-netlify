@@ -32,67 +32,82 @@ exports.handler = async event => {
 
 async function findImages(client, query = {} ) {
   // Set up filter from query object
-  const page = query.p,
-        parent = query.parent,
-        search = query.search,
-        country = query.country,
-        brand = query.brand,
-        dates = query.dates,
-        los = query.los,
-        ren = query.ren;
-  let filter = { $and: []};
+  const { p: page, search, brand, parent, country, dates, los, ren } = query;
+
+  let sortClause = { dateupload: -1 };
+
+  // Build $and array for all match conditions
+  const andConditions = [];
   
-  if(search) {
-    //const searchRegExp = new RegExp(`(?=.*${search.split(' ').join(')(?=.*')}).*`, 'i');
-    //filter.$and.push({ title: searchRegExp });
-    // Mongo $search is much faster
-    filter.$and.push(
-      { $text: { $search: search }}
-    );
+  // Required: parent brand filter
+  if (parent) {
+    andConditions.push({ brand: parent });
   }
 
-  filter.$and.push({ brand: parent });
+  // Text search
+  if (search && search.trim()) {
+    andConditions.push({ $text: { $search: search.trim() } });
+    // When using text search, sort by text score first, then by date
+    sortClause = { score: { $meta: "textScore" }, dateupload: -1 };
+  }
 
-  if(typeof dates !== 'undefined' && dates.length > 20) {
-    //make sure dates is defined and isn't NaN (20 ensures we have actual data)
-    const unixDates = dates.split(",").map(date => new Date(date).getTime() / 1000);
-    console.log(unixDates);
-    filter.$and.push({
-      dateupload: {
-        $gte: unixDates[0],
-        $lte: unixDates[1]
+  // Brand code prefix
+  if (brand) {
+    andConditions.push({ title: new RegExp(`^${brand}`, 'i') });
+  }
+  
+  // Country filter - requires spaces on either side
+  if (country) {
+    andConditions.push({ title: new RegExp(`\\s${country}\\s`, 'i') });
+  }
+
+  // Date range
+  if (dates && dates.length > 20) {
+    const [start, end] = dates.split(",").map((d) => Math.floor(new Date(d).getTime() / 1000));
+    andConditions.push({ dateupload: { $gte: start, $lte: end } });
+  }
+
+  // LOS filter
+  if (los === "true") {
+    andConditions.push({ title: /LOS/i });
+  }
+
+  // Ren filter
+  if (ren === "true") {
+    andConditions.push({ title: /^\w{1,3}Ren\d/i });
+  }
+
+  // Build final match condition
+  const matchCondition = andConditions.length > 0 ? { $and: andConditions } : {};
+
+  const pipeline = [
+    { $match: matchCondition },
+    // Project the text score if we're doing text search
+    ...(search && search.trim() ? [{ $addFields: { score: { $meta: "textScore" } } }] : []),
+    {
+      $facet: {
+        results: [
+          { $sort: sortClause },
+          { $skip: page > 0 ? ((page - 1) * maximumNumberOfResults) : 0 },
+          { $limit: maximumNumberOfResults }
+        ],
+        totalCount: [{ $count: "count" }]
       }
-    });
-  }
-
-  if(country) {
-    const countryRegExp = new RegExp(country);
-    filter.$and.push({ title: countryRegExp });
-  }
-
-  const brandRegExp = new RegExp('^'+brand+'(Ren)?\\d\\d');
-  if(typeof brand !== 'undefined' && brand.length >= 1) filter.$and.push({ title: brandRegExp});
-
-  const losRegExp = new RegExp('LOS');
-  if(los === "true") filter.$and.push({ title: losRegExp});
-
-  const renRegExp = new RegExp(/^\w{1,3}Ren./);
-  if(ren === "true") filter.$and.push({ title: renRegExp});
+    },
+    {
+      $project: {
+        results: 1,
+        count: { $arrayElemAt: ["$totalCount.count", 0] }
+      }
+    }
+  ];
 
   // logging filter for debugging an issue
-  console.log(filter);
+  console.dir(pipeline, { depth: null, colors: true });
 
-  let sort = { dateupload: -1 };
-  if (filter.$and.some(cond => cond.$text)) {
-    sort = { score: { $meta: "textScore" }, dateupload: -1 };
-  }
-  const cursor = client.db("image_bank").collection("images").find(filter)
-    .project(filter.$and.some(cond => cond.$text) ? { score: { $meta: "textScore" } } : {})
-    .sort(sort)
-    .skip(page > 0 ? ((page - 1) * maximumNumberOfResults) : 0)
-    .limit(maximumNumberOfResults);
-  const images = await cursor.toArray();
-  const count = await client.db("image_bank").collection("images").countDocuments(filter);
+  const [res] = await client.db("image_bank").collection("images").aggregate(pipeline).toArray();
+  const images = res.results;
+  const count = res.count || 0;
   console.log(`Found ${count} item(s).`);
   return { count, images };
 }
