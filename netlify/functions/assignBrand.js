@@ -32,6 +32,7 @@ exports.handler = async (event, context) => {
     console.log(`Brand: ${brand}`);
     console.log(`Job Number: ${jobNumber}`);
 
+    const client = new MongoClient(uri);
     let statusCode;
     const filter = {
       $and: [
